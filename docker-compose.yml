@@ -32,6 +32,12 @@ services:
       REBALANCE_INTERVAL: "0.25"
       FLOW_QUEUE_MAX: "10000"
       GATE_INITIALLY_PAUSED: "false"
+      # 中央出包调度器：单轮所有流发送尝试合计上限；达限即让出事件循环给控制 API
+      EGRESS_ROUND_MAX: "100"
+      # 达限/本轮有发送后让出事件循环的秒数（0=仅让出一次控制权，不额外睡眠）
+      EGRESS_YIELD_INTERVAL: "0"
+      # 暂停/双断/无就绪报文时的巡检睡眠秒数
+      EGRESS_IDLE_INTERVAL: "0.02"
     ports:
       - "8000:8000"
       - "5000:5000/udp"

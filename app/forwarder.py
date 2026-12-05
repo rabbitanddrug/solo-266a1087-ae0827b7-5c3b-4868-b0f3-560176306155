@@ -2,23 +2,34 @@
 
 语义保证（与需求逐条对应）：
 
-1. 流（flow）= 设备来源 ``(源 IP, 源端口)``；每条流一个 ``asyncio.Queue`` 和一个
-   专属 worker，单消费者严格按入队顺序发送，因此**同一流严格 FIFO**，不同流的
-   worker 并发运行、报文可以交错。
+1. 流（flow）= 设备来源 ``(源 IP, 源端口)``；每条流一个 ``asyncio.Queue``，由
+   **唯一的中央出包调度器**（egress scheduler）轮询消费。每条流在一轮中最多
+   取出一个报文，因此热流持续进包时其他就绪流也必然轮到；单消费者模型保证
+   **同一流严格 FIFO、每个报文至多尝试一次**（无重发、无复制），不同流的
+   报文按轮询顺序交错发送。
 2. 新流在当前**可用（up）线路**之间按轮询（round-robin）选择归属线路 ``home_link``。
-3. 全局出包闸门 ``gate``：``pause()`` 后 worker 不再发往任何线路，报文在流队列中
-   积包；``resume()`` 后按序放行。
-4. 模拟某条线路断开（``set_link_down``）时，**只迁移 active_link 落在故障线路上的
+3. 全局出包闸门 ``gate``：``pause()`` 后调度器不再发往任何线路，但 UDP 入口
+   照常收包并按原规则入流队列积包；``resume()`` 后按序放行、按 FIFO 排空。
+4. **单轮出包上限**（``EGRESS_ROUND_MAX``，可经 API 动态调整）：一轮内所有流的
+   “发送尝试”按合计计数（发送失败也消耗一次尝试），达到上限后调度器立即
+   ``sleep`` 让出事件循环（yield 时长由 ``EGRESS_YIELD_INTERVAL`` 控制，0 表示
+   仅让出一次控制权），控制 API 的暂停/切线请求因此能在最多一轮内生效，
+   不会被大批积包饿死。
+5. 模拟某条线路断开（``set_link_down``）时，**只迁移 active_link 落在故障线路上的
    流**到另一条可用线路；流队列是 per-flow 的，队列里尚未发出的报文随流改走新线路，
-   每个报文只被 worker 取出一次、发送一次（无重发、无复制）。
-5. 线路恢复（``set_link_up``）后不立刻回迁：流继续走当前线路；后台巡检只对
-   ``backlog == 0``（队列及 worker 在手报文均已发完）且持续空闲达到
+   每个报文只被调度器取出一次、尝试一次。报文实际发送前才解析当前线路，
+   因此切线后待发报文一律按当前线路状态选路。
+6. 线路恢复（``set_link_up``）后不立刻回迁：流继续走当前线路；后台巡检只对
+   ``backlog == 0``（队列报文均已尝试发送）且持续空闲达到
    ``idle_timeout`` 的流，把路由重新选回建流时轮询确定的归属线路（home）。
-6. 若两条线路同时不可用，worker 会在发送前等待，报文留在流处理管线中不丢失；
+7. 若两条线路同时不可用，调度器在发送前等待，报文留在流队列中不丢失；
    任一线路恢复后继续按序发出。
+8. ``reset_runtime()`` 会清空全部流及其队列——被清掉的积包不再存在于任何队列中，
+   调度器之后不可能再发出它们；计数、轨迹、线路与闸门同步复位。
 
 所有状态都在同一 asyncio 事件循环线程内修改；API 处理函数与 UDP 回调都运行在
-该循环上，状态切换方法为同步原子操作。
+该循环上，状态切换方法为同步原子操作；一轮调度（``_run_egress_round``）本身
+不含任何 ``await``，与控制面操作天然互斥。
 """
 
 from __future__ import annotations
@@ -70,7 +81,7 @@ class FlowState:
     active_link: str                      # 当前实际发送线路
     queue: asyncio.Queue[Packet]
     enqueue_seq: int = 0
-    backlog: int = 0                      # 已入队但尚未完成发送的报文数（含 worker 已取出待发）
+    backlog: int = 0                      # 已入队但尚未完成发送尝试的报文数
     ingested: int = 0
     sent: int = 0
     send_errors: int = 0
@@ -80,7 +91,6 @@ class FlowState:
     last_sent_at: float | None = None
     last_link: str | None = None
     idle_since: float | None = None       # backlog 首次归 0 的时刻；有新报文时清空
-    worker: asyncio.Task[None] | None = None
 
 
 @dataclass
@@ -92,6 +102,8 @@ class ForwarderStats:
     flows_created: int = 0
     flows_migrated: int = 0       # 故障迁移次数（按流计）
     flows_rerouted: int = 0       # 恢复后空闲回切次数
+    egress_rounds: int = 0        # 中央调度器实际产生发送的轮次
+    egress_attempts: int = 0      # 累计发送尝试（成功 + 失败）
 
 
 class Sender(Protocol):
@@ -201,6 +213,13 @@ class Forwarder:
         self._trace_seq = itertools.count()
         self.trace: deque[dict[str, Any]] = deque(maxlen=settings.trace_max)
 
+        # 中央出包调度器状态
+        self.egress_round_max: int = settings.egress_round_max  # 单轮发送尝试合计上限（可热更新）
+        self.egress_yield_interval: float = settings.egress_yield_interval
+        self.egress_idle_interval: float = settings.egress_idle_interval
+        self._egress_cursor = 0                  # 轮询游标：每轮从不同起点扫描，保证长期公平
+        self._last_round_attempts = 0
+        self._egress_task: asyncio.Task[None] | None = None
         self._rebalancer_task: asyncio.Task[None] | None = None
         self._ingest_transport: asyncio.DatagramTransport | None = None
         self._started = False
@@ -216,6 +235,9 @@ class Forwarder:
         self._rebalancer_task = asyncio.create_task(
             self._rebalance_loop(), name="gsb-rebalancer"
         )
+        self._egress_task = asyncio.create_task(
+            self._egress_loop(), name="gsb-egress"
+        )
         if start_ingest:
             protocol = IngestProtocol(self)
             transport, _ = await loop.create_datagram_endpoint(
@@ -225,34 +247,30 @@ class Forwarder:
             self._ingest_transport = transport
         self._started = True
         log.info(
-            "forwarder started: ingest udp %s:%s, links=%s, idle_timeout=%.2fs",
+            "forwarder started: ingest udp %s:%s, links=%s, idle_timeout=%.2fs, "
+            "egress_round_max=%d, egress_yield=%.3fs",
             self.settings.ingest_host,
             self.settings.ingest_port,
             [(lid, self.links[lid].endpoint.host, self.links[lid].endpoint.udp_port,
               "up" if self.links[lid].up else "down") for lid in self.link_order],
             self.settings.idle_timeout,
+            self.egress_round_max,
+            self.egress_yield_interval,
         )
 
     async def stop(self) -> None:
-        if self._rebalancer_task is not None:
-            self._rebalancer_task.cancel()
-            try:
-                await self._rebalancer_task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
-            self._rebalancer_task = None
+        for task in (self._egress_task, self._rebalancer_task):
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+        self._egress_task = None
+        self._rebalancer_task = None
         if self._ingest_transport is not None:
             self._ingest_transport.close()
             self._ingest_transport = None
-        for flow in list(self.flows.values()):
-            if flow.worker is not None:
-                flow.worker.cancel()
-        for flow in list(self.flows.values()):
-            if flow.worker is not None:
-                try:
-                    await flow.worker
-                except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                    pass
         self.sender.close()
         self._started = False
 
@@ -313,7 +331,7 @@ class Forwarder:
                 self.stats.flows_migrated += 1
                 item["action"] = "migrated"
             else:
-                # 没有任何可用线路：保持现状，worker 会等待线路恢复
+                # 没有任何可用线路：保持现状，调度器会等待线路恢复
                 item["action"] = "waiting_for_link"
             migrated.append(item)
         log.warning("link %s DOWN; affected flows=%d -> %s", link_id, len(migrated), migrated)
@@ -369,7 +387,7 @@ class Forwarder:
         if flow is None:
             home = self._round_robin(self._new_flow_rr, self.available_links())
             if home is None:
-                # 启动时两条线路都被模拟断开的极端情况：先挂到第一条，worker 会等待
+                # 启动时两条线路都被模拟断开的极端情况：先挂到第一条，调度器会等待
                 home = self.link_order[0]
             flow = FlowState(
                 key=key,
@@ -378,7 +396,6 @@ class Forwarder:
                 active_link=home,
                 queue=asyncio.Queue(maxsize=self.settings.flow_queue_max),
             )
-            flow.worker = asyncio.create_task(self._flow_worker(flow), name=f"flow-{key}")
             self.flows[key] = flow
             self.stats.flows_created += 1
             log.info("new flow %s (source=%s) selected home link %s", key, addr, home)
@@ -407,10 +424,12 @@ class Forwarder:
         self.stats.ingested += 1
 
     def reset_runtime(self) -> None:
-        """清空所有流/轨迹/计数并把线路与闸门复位（测试与演示用）。"""
-        for flow in list(self.flows.values()):
-            if flow.worker is not None:
-                flow.worker.cancel()
+        """清空所有流/队列/轨迹/计数并把线路与闸门复位（测试与演示用）。
+
+        流表与 per-flow 队列整体丢弃：被清掉的积包不再被任何对象引用，中央调度器
+        下一轮扫描时这些流已不存在，因此**重置清掉的报文之后绝不会发出**。
+        同时把调度游标归零、单轮上限等参数恢复为环境变量配置的初值。
+        """
         self.flows.clear()
         self.trace.clear()
         self.stats = ForwarderStats()
@@ -418,6 +437,11 @@ class Forwarder:
         self._failover_rr = itertools.count()
         self._global_seq = itertools.count()
         self._trace_seq = itertools.count()
+        self._egress_cursor = 0
+        self._last_round_attempts = 0
+        self.egress_round_max = self.settings.egress_round_max
+        self.egress_yield_interval = self.settings.egress_yield_interval
+        self.egress_idle_interval = self.settings.egress_idle_interval
         for link in self.links.values():
             link.up = True
             link.sent = 0
@@ -425,14 +449,54 @@ class Forwarder:
             link.down_at = None
             link.up_at = None
         self.gate.set()
-        log.info("forwarder runtime reset")
+        log.info("forwarder runtime reset; queued packets discarded and will never be sent")
+
+    def configure_egress(
+        self,
+        round_max: int | None = None,
+        yield_interval: float | None = None,
+        idle_interval: float | None = None,
+    ) -> dict[str, Any]:
+        """运行期热更新中央调度器参数（控制 API 调用，与调度循环同线程原子生效）。"""
+        if round_max is not None:
+            if round_max < 1:
+                raise ValueError("egress round_max must be >= 1")
+            self.egress_round_max = int(round_max)
+        if yield_interval is not None:
+            if yield_interval < 0:
+                raise ValueError("egress yield_interval must be >= 0")
+            self.egress_yield_interval = float(yield_interval)
+        if idle_interval is not None:
+            if idle_interval < 0:
+                raise ValueError("egress idle_interval must be >= 0")
+            self.egress_idle_interval = float(idle_interval)
+        log.info(
+            "egress scheduler reconfigured: round_max=%d yield=%.3fs idle=%.3fs",
+            self.egress_round_max, self.egress_yield_interval, self.egress_idle_interval,
+        )
+        return self.egress_dict()
+
+    def egress_dict(self) -> dict[str, Any]:
+        return {
+            "round_max": self.egress_round_max,
+            "yield_interval": self.egress_yield_interval,
+            "idle_interval": self.egress_idle_interval,
+            "rounds_with_sends": self.stats.egress_rounds,
+            "total_attempts": self.stats.egress_attempts,
+            "last_round_attempts": self._last_round_attempts,
+            "cursor": self._egress_cursor,
+        }
 
     # ------------------------------------------------------------------ #
-    # 每流 worker：FIFO + 闸门 + 发送
+    # 中央出包调度器：轮询公平 + 单轮发送尝试上限 + 闸门/线路等待
     # ------------------------------------------------------------------ #
 
     def _resolve_send_link(self, flow: FlowState) -> str | None:
-        """返回本报文应使用的线路；active 线路已断时惰性改选一条可用线路。"""
+        """返回本报文应使用的线路；active 线路已断时惰性改选一条可用线路。
+
+        在报文**实际发送前**调用，因此暂停期间发生的切线会自然作用于待发报文：
+        待发报文一律按发送时刻的当前线路状态选路。
+        """
         if self.links[flow.active_link].up:
             return flow.active_link
         target = self._round_robin(self._failover_rr, self.available_links())
@@ -444,30 +508,69 @@ class Forwarder:
             log.warning("flow %s lazy failover %s -> %s", flow.key, old, target)
         return target
 
-    async def _flow_worker(self, flow: FlowState) -> None:
+    async def _egress_loop(self) -> None:
+        """常驻出包循环：每轮执行一次有界扫描，随后让出事件循环。"""
         try:
             while True:
-                pkt = await flow.queue.get()
-                try:
-                    # 暂停时在此挂起；报文已离开队列但仍计入 flow.backlog，
-                    # 因此“队列清空”判定不会漏掉这个在制报文。
-                    await self.gate.wait()
-
-                    link_id = self._resolve_send_link(flow)
-                    while link_id is None:
-                        # 所有线路均断开：报文保留在本 worker，等待恢复，不丢不重。
-                        await asyncio.sleep(0.05)
-                        link_id = self._resolve_send_link(flow)
-                    self._send_one(flow, pkt, link_id)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:  # noqa: BLE001 - 单流 worker 不能因一个报文退出
-                    log.exception("flow worker error for %s", flow.key)
-                finally:
-                    flow.queue.task_done()
+                attempts = self._run_egress_round()
+                if attempts > 0:
+                    # 本轮发出过报文：统计轮次，并按配置让出事件循环。
+                    self.stats.egress_rounds += 1
+                    self._last_round_attempts = attempts
+                    await asyncio.sleep(self.egress_yield_interval)
+                else:
+                    # 暂停 / 双断 / 无就绪报文：慢速巡检，避免空转烧 CPU。
+                    await asyncio.sleep(self.egress_idle_interval)
         except asyncio.CancelledError:
-            log.debug("flow worker cancelled: %s", flow.key)
+            log.debug("egress scheduler cancelled")
             raise
+
+    def _run_egress_round(self) -> int:
+        """执行一轮出包扫描（同步、无 await，与控制面操作互斥）。
+
+        公平性：按 key 排序得到稳定流序，每轮从轮转游标起点开始**单遍**扫描，
+        **每条流在一个轮次中至多被服务一次**，无论它进包多快。一轮在
+        “发送尝试合计达到单轮上限”或“整张流表扫描完毕”时结束，随后
+        ``_egress_loop`` 必定 sleep 让出事件循环。轮末游标前移一格，使下一轮
+        从下一条流开始，跨轮严格轮转——热流持续进包时其他就绪流（含只有几个
+        包的短流）也按轮稳定得到发送机会。
+
+        返回本轮实际发生的**发送尝试**次数（成功与失败都计数）。
+        """
+        # 暂停 / 没有任何可用线路时不出包；报文全部留在各自队列里，不丢不重。
+        if self.paused or not self.available_links():
+            return 0
+        keys = sorted(self.flows)
+        if not keys:
+            return 0
+        n = len(keys)
+        start = self._egress_cursor % n
+        attempts = 0
+        # 单遍有界扫描（至多 n 次迭代）：每条流至多消费一个报文；达单轮上限即停。
+        for step in range(n):
+            if attempts >= self.egress_round_max:
+                break
+            key = keys[(start + step) % n]
+            flow = self.flows.get(key)
+            if flow is None or flow.queue.empty():
+                continue  # 空队列流跳过，不消耗发送尝试名额
+            # 防御性检查（本方法同步执行，实际不会在轮中变化）：闸门关/双断则
+            # 立即结束本轮，报文原封不动留在队列。
+            if self.paused or not self.available_links():
+                break
+            link_id = self._resolve_send_link(flow)
+            if link_id is None:
+                continue  # 该流暂时无路可走，跳过，报文不出队
+            pkt = flow.queue.get_nowait()
+            try:
+                self._send_one(flow, pkt, link_id)
+            finally:
+                flow.queue.task_done()
+            attempts += 1
+            self.stats.egress_attempts += 1
+        # 下一轮从本轮起点的下一条流开始，保证跨轮严格轮转（即使本轮被上限截断）
+        self._egress_cursor = (start + 1) % n
+        return attempts
 
     def _send_one(self, flow: FlowState, pkt: Packet, link_id: str) -> None:
         link = self.links[link_id]
@@ -590,6 +693,7 @@ class Forwarder:
             "ingest": {"host": self.settings.ingest_host, "port": self.settings.ingest_port, "proto": "udp"},
             "idle_timeout": self.settings.idle_timeout,
             "rebalance_interval": self.settings.rebalance_interval,
+            "egress": self.egress_dict(),
             "links": [self.link_dict(self.links[lid]) for lid in self.link_order],
             "flow_count": len(self.flows),
             "stats": {
@@ -600,5 +704,7 @@ class Forwarder:
                 "flows_created": self.stats.flows_created,
                 "flows_migrated": self.stats.flows_migrated,
                 "flows_rerouted": self.stats.flows_rerouted,
+                "egress_rounds": self.stats.egress_rounds,
+                "egress_attempts": self.stats.egress_attempts,
             },
         }

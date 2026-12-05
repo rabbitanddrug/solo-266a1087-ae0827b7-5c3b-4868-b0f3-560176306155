@@ -21,6 +21,10 @@ A_UDP="${A_UDP:-9001}"; A_HTTP="${A_HTTP:-8081}"
 B_UDP="${B_UDP:-9002}"; B_HTTP="${B_HTTP:-8082}"
 API_PORT="${API_PORT:-8000}"; INGEST_PORT="${INGEST_PORT:-5000}"
 IDLE_TIMEOUT="${IDLE_TIMEOUT:-2}"
+# 中央出包调度器：本地实测用较小的单轮上限，便于观察“达限让出事件循环”
+EGRESS_ROUND_MAX="${EGRESS_ROUND_MAX:-20}"
+EGRESS_YIELD_INTERVAL="${EGRESS_YIELD_INTERVAL:-0}"
+EGRESS_IDLE_INTERVAL="${EGRESS_IDLE_INTERVAL:-0.02}"
 
 # 启动一个脱离当前终端/管道的守护进程：
 # - setsid 让进程成为新会话/进程组组长，stop 时可整组回收；
@@ -99,6 +103,8 @@ case "${1:-start}" in
       LINK_A_ID=A LINK_A_HOST=127.0.0.1 LINK_A_UDP_PORT="$A_UDP" LINK_A_HTTP_URL="http://127.0.0.1:$A_HTTP" \
       LINK_B_ID=B LINK_B_HOST=127.0.0.1 LINK_B_UDP_PORT="$B_UDP" LINK_B_HTTP_URL="http://127.0.0.1:$B_HTTP" \
       IDLE_TIMEOUT="$IDLE_TIMEOUT" REBALANCE_INTERVAL=0.2 \
+      EGRESS_ROUND_MAX="$EGRESS_ROUND_MAX" EGRESS_YIELD_INTERVAL="$EGRESS_YIELD_INTERVAL" \
+      EGRESS_IDLE_INTERVAL="$EGRESS_IDLE_INTERVAL" \
       "$PYTHON" -m uvicorn app.control:app --host 127.0.0.1 --port "$API_PORT"
     wait_health "http://127.0.0.1:$API_PORT/health" 60 || { echo "forwarder not healthy"; exit 1; }
     echo

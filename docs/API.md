@@ -31,6 +31,9 @@ curl -s http://127.0.0.1:8000/health
   "ingest": {"host": "0.0.0.0", "port": 5000, "proto": "udp"},
   "idle_timeout": 5.0,
   "rebalance_interval": 0.25,
+  "egress": {"round_max": 100, "yield_interval": 0.0, "idle_interval": 0.02,
+             "rounds_with_sends": 41, "total_attempts": 205,
+             "last_round_attempts": 5, "cursor": 1},
   "links": [
     {"id": "A", "up": true, "udp_host": "uplink-a", "udp_port": 9001,
      "receiver_http_url": "http://uplink-a:8081", "sent": 19,
@@ -42,13 +45,14 @@ curl -s http://127.0.0.1:8000/health
   "flow_count": 7,
   "stats": {"ingested": 45, "sent": 45, "send_errors": 0,
             "dropped_queue_full": 0, "flows_created": 7,
-            "flows_migrated": 5, "flows_rerouted": 5}
+            "flows_migrated": 5, "flows_rerouted": 5,
+            "egress_rounds": 41, "egress_attempts": 205}
 }
 ```
 
 ## 2. 闸门：暂停 / 放行出包
 
-暂停后，入站报文仍按流进入各自队列（积包），worker 不向任何线路发送；
+暂停后，入站报文仍按流进入各自队列（积包），中央调度器不向任何线路发送；
 放行后每条流按入队顺序排空。
 
 ```bash
@@ -62,6 +66,44 @@ curl -X POST http://127.0.0.1:8000/api/gate/resume
 curl -X POST http://127.0.0.1:8000/api/gate \
   -H 'Content-Type: application/json' -d '{"paused": true}'
 ```
+
+## 2b. 中央出包调度器：单轮出包上限（查询 / 热更新）
+
+转发器用**唯一的中央出包调度器**轮询所有流：每条流在一个轮次中至多被服务一次，
+轮询游标每轮前移一格，因此热流持续进包时其他就绪流（含短流）也按轮轮到；
+同一流严格 FIFO、每个报文至多尝试一次（失败也不重发）。
+
+- `EGRESS_ROUND_MAX`（默认 100）：**单轮出包上限**。一轮内所有流的“发送尝试”
+  按合计计数（发送失败也消耗一次尝试），达到上限后调度器立即让出事件循环，
+  控制面的暂停/切线请求因此最多等一轮即可生效，不会被大批积包饿死。
+- `EGRESS_YIELD_INTERVAL`（默认 0）：有发送的轮次之后让出事件循环的秒数；
+  `0` 表示只让出一次控制权（`await asyncio.sleep(0)`），不额外睡眠。
+- `EGRESS_IDLE_INTERVAL`（默认 0.02）：暂停/双断/无就绪报文时的巡检睡眠秒数。
+
+### `GET /api/egress`
+
+```bash
+curl -s http://127.0.0.1:8000/api/egress
+# {"ok": true, "egress": {
+#   "round_max": 100, "yield_interval": 0.0, "idle_interval": 0.02,
+#   "rounds_with_sends": 41, "total_attempts": 205,
+#   "last_round_attempts": 5, "cursor": 1}}
+```
+
+### `POST /api/egress`
+
+请求体字段均可省略（留空保持不变）。`round_max` 必须 `>=1`、两个 interval
+必须 `>=0`，否则返回 `422`。
+
+```bash
+# 大批积包放行前调小单轮上限，让出循环更频繁，暂停/切线更跟手
+curl -X POST http://127.0.0.1:8000/api/egress \
+  -H 'Content-Type: application/json' \
+  -d '{"round_max": 20, "yield_interval": 0.005}'
+```
+
+`GET /api/status` 的 `egress` 节点与 `stats.egress_rounds/egress_attempts`
+返回同一组参数与累计计数。
 
 ## 3. 线路模拟：断开 / 恢复
 
@@ -117,7 +159,7 @@ curl -X POST http://127.0.0.1:8000/api/links/A/up
       "home_link": "A",          // 建流时轮选确定的归属线路
       "active_link": "B",        // 当前实际发送线路（故障迁移后可为备用线）
       "queue_size": 0,
-      "backlog": 0,              // 已入队未发完（含 worker 在制报文）
+      "backlog": 0,              // 已入队但未完成发送尝试的报文数
       "ingested": 9, "sent": 9, "send_errors": 0,
       "migrations": 2,
       "created_ago": 12.3,
@@ -195,8 +237,10 @@ curl -s http://127.0.0.1:8000/api/received | jq '.links.A.order[-5:]'
 
 ### `POST /api/forward/reset`
 
-清空转发器全部流表、轨迹与计数，线路复位为 up、闸门复位为放行
-（不影响接收端记录，需配合 `/api/receivers/reset` 使用）。
+清空转发器全部流表、per-flow 队列、轨迹与计数，线路复位为 up、闸门复位为放行，
+调度器游标归零、单轮上限等参数恢复为环境变量初值（不影响接收端记录，需配合
+`/api/receivers/reset` 使用）。**被清掉的积包不再被任何对象引用，调度器之后
+不可能再发出它们（不补发）。**
 
 ---
 
@@ -230,4 +274,6 @@ curl -s $API/api/flows | jq '.flows[] | {key, home_link, active_link}'
 ```
 
 一键示例脚本（覆盖全部接口）：`bash scripts/api_examples.sh`。
-自动化实测（39 项断言）：`python3 scripts/e2e_test.py`。
+自动化实测（44 项断言）：`python3 scripts/e2e_test.py`。
+出包调度器专项演示（单轮上限、积包期间再次暂停、热流下短流公平，14 项核对）：
+`python3 scripts/egress_demo.py`。

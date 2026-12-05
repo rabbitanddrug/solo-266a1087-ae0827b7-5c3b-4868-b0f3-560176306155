@@ -30,6 +30,17 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw in ("1", "true", "yes", "on", "y")
 
 
+def _env_positive_int(name: str, default: int) -> int:
+    """正整数环境变量：非法/非正数时回退默认值（单轮出包上限不允许 <=0）。"""
+    value = _env_int(name, default)
+    return value if value >= 1 else default
+
+
+def _env_nonneg_float(name: str, default: float) -> float:
+    value = _env_float(name, default)
+    return value if value >= 0 else default
+
+
 @dataclass(frozen=True)
 class LinkEndpoint:
     """一条上联线路的发送目标（UDP 接收端）与其控制面查询地址。"""
@@ -55,6 +66,10 @@ class Settings:
     flow_queue_max: int          # 每条流的积压队列上限（报文数）
     trace_max: int               # 转发侧发送轨迹保留条数
     gate_initially_paused: bool  # 启动时是否默认暂停出包
+    # 中央出包调度器参数
+    egress_round_max: int        # 单轮出包上限：一轮内所有流的“发送尝试”合计达到该值即让出事件循环
+    egress_yield_interval: float # 达到上限/本轮有发送后让出事件循环的时长（秒；0 表示仅让出一次控制权）
+    egress_idle_interval: float  # 暂停/无可用线路/无就绪报文时调度器的巡检睡眠（秒）
     links: tuple[LinkEndpoint, ...]
 
     @classmethod
@@ -81,5 +96,8 @@ class Settings:
             flow_queue_max=_env_int("FLOW_QUEUE_MAX", 10000),
             trace_max=_env_int("TRACE_MAX", 5000),
             gate_initially_paused=_env_bool("GATE_INITIALLY_PAUSED", False),
+            egress_round_max=_env_positive_int("EGRESS_ROUND_MAX", 100),
+            egress_yield_interval=_env_nonneg_float("EGRESS_YIELD_INTERVAL", 0.0),
+            egress_idle_interval=_env_nonneg_float("EGRESS_IDLE_INTERVAL", 0.02),
             links=links,
         )

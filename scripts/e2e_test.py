@@ -23,6 +23,7 @@ import argparse
 import json
 import socket
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
@@ -198,8 +199,20 @@ def main() -> int:
                  timeout=30)
         status0 = http_request("GET", f"{api}/api/status")
         chk.info(f"forwarder status: gate={status0['gate']}, idle_timeout={status0['idle_timeout']}s, "
-                 f"links={[(l['id'], l['up']) for l in status0['links']]}")
+                 f"egress={status0['egress']}, links={[(l['id'], l['up']) for l in status0['links']]}")
         idle_timeout = float(status0["idle_timeout"])
+
+        # 单轮出包上限等调度参数可查询且为正整数
+        egr0 = http_request("GET", f"{api}/api/egress")["egress"]
+        chk.check("调度器参数接口可用且单轮上限为正整数",
+                  egr0["round_max"] >= 1 and egr0["yield_interval"] >= 0
+                  and "total_attempts" in egr0 and "rounds_with_sends" in egr0,
+                  str(egr0))
+        try:
+            http_request("POST", f"{api}/api/egress", {"round_max": 0})
+            chk.check("非法单轮上限被拒绝(422)", False, "服务端未拒绝 round_max=0")
+        except urllib.error.HTTPError as exc:
+            chk.check("非法单轮上限被拒绝(422)", exc.code == 422, f"code={exc.code}")
 
         def _receivers_ok() -> bool:
             snap = received_snapshot(api)
@@ -309,7 +322,7 @@ def main() -> int:
 
         time.sleep(0.4)
         snap = received_snapshot(api)
-        chk.check("仍处暂停时 ACC 依旧零实收（报文在队列/worker 中随流等待）",
+        chk.check("仍处暂停时 ACC 依旧零实收（报文在流队列中随流等待）",
                   len(flow_records(snap, "ACC")) == 0)
 
         t_resume = time.monotonic()
@@ -501,8 +514,33 @@ def main() -> int:
         gf_recs = flow_records(received_snapshot(api), "GF")
         chk.check("放行后 GF-0 实收一次", len(gf_recs) == 1 and gf_recs[0][1]["seq"] == 0, str(gf_recs))
 
-        # ---- 7. 最终聚合视图 --------------------------------------------------
-        chk.section("7. 接口返回两路接收端实收顺序（最终快照）")
+        # ---- 7. 重置清掉的积包之后不得发出 -----------------------------------
+        chk.section("7. 运行态重置：清掉的积包之后绝不会发出")
+        http_request("POST", f"{api}/api/gate/pause")
+        keys_before_rst = flow_key_set(api)
+        rst = FlowSource("RST", args.ingest_host, args.ingest_port, args.bind_host)
+        sources.append(rst)
+        for seq in range(6):
+            rst.send(seq)
+        rst_key = discover_new_key(api, keys_before_rst)
+        wait_backlog(api, rst_key, 6, timeout=args.wait_timeout)
+        time.sleep(0.3)
+        chk.check("RST 积包在暂停期间零实收", len(flow_records(received_snapshot(api), "RST")) == 0)
+        http_request("POST", f"{api}/api/forward/reset")  # 流表与队列整体丢弃
+        time.sleep(0.5)
+        chk.check("重置后流表为空、调度计数归零",
+                  http_request("GET", f"{api}/api/flows")["count"] == 0
+                  and http_request("GET", f"{api}/api/status")["stats"]["ingested"] == 0,
+                  str(http_request("GET", f"{api}/api/status")["stats"]))
+        http_request("POST", f"{api}/api/gate/resume")
+        time.sleep(0.5)
+        # 接收端记录未清：重置前 RST 零实收，重置后这些报文已不存在，永远不会补发
+        chk.check("被重置清掉的 6 个 RST 积包之后仍零实收（不补发）",
+                  len(flow_records(received_snapshot(api), "RST")) == 0,
+                  str([r.get("seq") for r in flow_records(received_snapshot(api), "RST")]))
+
+        # ---- 8. 最终聚合视图 --------------------------------------------------
+        chk.section("8. 接口返回两路接收端实收顺序（最终快照）")
         snap = received_snapshot(api)
         for lid in ("A", "B"):
             node = snap["links"][lid]

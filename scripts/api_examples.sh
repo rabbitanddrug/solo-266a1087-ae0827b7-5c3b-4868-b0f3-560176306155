@@ -49,4 +49,22 @@ echo; echo "### 10) 单独切换闸门的另一种写法"
 $CURL -X POST "$API/api/gate" -H 'Content-Type: application/json' -d '{"paused": true}' | j
 $CURL -X POST "$API/api/gate" -H 'Content-Type: application/json' -d '{"paused": false}' | j
 
+echo; echo "### 11) 中央出包调度器：查询单轮出包上限等参数与累计轮次/尝试"
+$CURL "$API/api/egress" | j
+
+echo; echo "### 12) 热更新单轮出包上限（大批积包时调小，让出循环更频繁，暂停/切线更跟手）"
+$CURL -X POST "$API/api/egress" -H 'Content-Type: application/json' \
+  -d '{"round_max": 20, "yield_interval": 0.005}' | j
+# 非法值会被 422 拒绝（round_max 必须 >=1，interval 必须 >=0）
+curl -s -o /dev/null -w "round_max=0 -> HTTP %{http_code}（预期 422）\n" \
+  -X POST "$API/api/egress" -H 'Content-Type: application/json' -d '{"round_max": 0}'
+
+echo; echo "### 13) 积包期间再次暂停 + 热流下短流不挨饿的完整演示（14 项核对）"
+# 该脚本自带清场、热更新上限、暂停-再暂停-再放行、短流公平与参数恢复：
+if command -v python3 >/dev/null 2>&1; then
+  python3 scripts/egress_demo.py || true
+else
+  echo "（未找到 python3，跳过；可手动运行 scripts/egress_demo.py）"
+fi
+
 echo; echo "示例完成。"

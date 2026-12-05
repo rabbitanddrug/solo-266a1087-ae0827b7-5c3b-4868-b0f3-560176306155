@@ -5,15 +5,18 @@
 
 - 设备遥测从 UDP `:5000` 进入，**按来源 IP + 源端口区分流**；
 - 新流在当前可用线路间**轮选（round-robin）**，流与线路绑定；
-- 控制接口可**暂停 / 放行出包**（暂停时报文在 per-flow 队列积包）；
+- 控制接口可**暂停 / 放行出包**（暂停时报文在 per-flow 队列积包，入站照常收包）；
+- **中央出包调度器**轮询所有流：每条流每轮至多服务一次，热流不饿死其他就绪流；
+  **可配置单轮出包上限**（`EGRESS_ROUND_MAX`，可经 API 热更新），按所有流的
+  发送尝试合计，达限即让出事件循环给控制 API，大批积包期间也能及时暂停/切线；
 - 可**模拟某一路断开与恢复**：断开时只把故障线路上的流迁到另一路，
   队列中积压报文随流转发，**每包只发送一次**；
-- 每条流由独立 worker + FIFO 队列发送，**流内严格按入队顺序送达**，
-  不同流并发、可以交错；
+- 每条流一个 FIFO 队列、由唯一调度器单消费者按入队顺序发送，**流内严格 FIFO**，
+  不同流按轮询顺序交错；
 - 线路恢复后，已分配流**继续走当前线路**，等队列清空且空闲超时
   （`IDLE_TIMEOUT`）后才把流重新选回归属线路；
 - `GET /api/received` **返回两路 UDP 接收端各自的实际实收顺序**；
-- 提供 Docker Compose 一键启动、API 示例脚本与端到端实测脚本。
+- 提供 Docker Compose 一键启动、API 示例脚本、出包调度器专项演示与端到端实测脚本。
 
 ## 架构
 
@@ -26,13 +29,14 @@
 │                                                               │
 │  IngestProtocol ──► Forwarder.ingest()                        │
 │        流 key = 源IP:源端口                                    │
-│        ┌─────────────── 每流: asyncio.Queue + 专属 worker ─┐  │
+│        ┌─────────────── 每流: FIFO asyncio.Queue ───────────┐  │
 │        │ FlowState: home_link(建流轮选) / active_link(当前)  │  │
 │        │  gate(全局暂停/放行)  backlog  idle_since            │  │
 │        └─────────────────────────────────────────────────────┘  │
+│  中央出包调度器(单消费者): 每流每轮至多1包 + 轮询游标 + 单轮上限  │
 │  路由: 新流 RR(可用链路) │ 断链迁移 │ 恢复后空闲回切巡检         │
-│  控制面: /api/gate/* /api/links/{A,B}/down|up /api/flows       │
-│         /api/trace /api/received (聚合两路接收端 HTTP)          │
+│  控制面: /api/gate/* /api/egress /api/links/{A,B}/down|up      │
+│         /api/flows /api/trace /api/received (聚合两路接收端 HTTP)│
 └───────────────┬──────────────────────────────┬────────────────┘
         UDP → uplink-a:9001            UDP → uplink-b:9002
         ┌──────────────────┐           ┌──────────────────┐
@@ -94,13 +98,17 @@ bash scripts/api_examples.sh
 | `REBALANCE_INTERVAL` | `0.25` | 空闲回切巡检周期（秒） |
 | `FLOW_QUEUE_MAX` | `10000` | 每流积压队列上限（报文数） |
 | `GATE_INITIALLY_PAUSED` | `false` | 启动即暂停出包 |
+| `EGRESS_ROUND_MAX` | `100` | 单轮出包上限：一轮内所有流发送尝试合计达限即让出事件循环（可 `POST /api/egress` 热更新，须 ≥1） |
+| `EGRESS_YIELD_INTERVAL` | `0` | 有发送的轮次后让出事件循环秒数（0=仅让出一次控制权） |
+| `EGRESS_IDLE_INTERVAL` | `0.02` | 暂停/双断/无就绪报文时调度巡检睡眠秒数 |
 
 ## 无 Docker 时的本地验证（本交付已实测）
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 PYTHON=.venv/bin/python bash scripts/local_stack.sh start   # 三进程 + 健康检查
-.venv/bin/python scripts/e2e_test.py                        # 39 项端到端断言
+.venv/bin/python scripts/e2e_test.py                        # 44 项端到端断言
+.venv/bin/python scripts/egress_demo.py                     # 出包调度器专项演示（14 项核对）
 bash scripts/local_stack.sh status
 bash scripts/local_stack.sh stop
 ```
@@ -108,48 +116,60 @@ bash scripts/local_stack.sh stop
 ## 核心行为与正确性设计
 
 1. **流标识**：`Forwarder.ingest()` 以 UDP 回调的 `(源 IP, 源端口)` 为 key；
-   每条流创建一个 `asyncio.Queue` 和一个常驻 worker。
+   每条流创建一个 FIFO `asyncio.Queue`，由唯一的中央出包调度器单消费者读取。
 2. **轮选**：新流创建时对当前 `up` 的线路列表用独立 `itertools.count` 取模轮选；
    某路断开时候选集实时收缩，因此轮选永远只在可用线路间进行。
-3. **FIFO 与一次发送**：每流只有一个消费者，`Queue.get()` 一次取出一个报文、
-   worker 内同步 `sendto` 完成后才处理下一个；报文无重发/复制路径。
-   `flow.backlog` 在入队时 +1、发送尝试完成后 −1，且包含“已出队但被闸门
-   挂起”的在制报文，保证“队列清空”判定不漏包。
-4. **暂停闸门**：全局 `asyncio.Event`；暂停时 worker 在发送前等待，
-   报文稳定留在流管线中；恢复后按序排空。
-5. **断链迁移**：`set_link_down()` 在同一事件循环线程内同步完成
-   “标记 down → 遍历流表 → 仅对 `active_link == 故障线` 的流改派”，
-   目标在其余 up 线路间轮选；API 响应返回每条迁移明细。
-   队列是 per-flow 的，迁移只改 `active_link` 指针，队列报文自然随流改道。
-6. **恢复回切**：`set_link_up()` 不移动任何健康流；巡检任务每
+3. **中央调度与流间公平**：`_egress_loop` 常驻运行，每轮 `_run_egress_round`
+   从轮转游标起点单遍扫描流表，**每条流一轮至多取一个报文**，轮末游标前移一格。
+   因此热流持续进包时其他就绪流（含只有几个包的短流）也按轮稳定轮到。
+4. **单轮出包上限与让出事件循环**：一轮内所有流的“发送尝试”按合计计数
+   （发送失败也消耗一次尝试），达到 `EGRESS_ROUND_MAX` 或流表扫描完毕即结束本轮，
+   随后必定 `sleep` 让出事件循环。控制 API（暂停/放行/切线/热更新上限）因此最多
+   等待一轮即可被调度处理，大批积包不会饿死控制面。一轮扫描为同步无 `await` 的
+   有界操作（至多遍历流表一次），与控制面状态切换天然互斥。
+5. **FIFO 与一次发送**：每条流只有调度器一个消费者，报文 `get_nowait()` 取出后
+   同步 `sendto` 尝试一次即结束（无重发/复制路径，发送失败也不重试）。
+   `flow.backlog` 在入队时 +1、发送尝试完成后 −1，保证“队列清空”判定准确。
+6. **暂停闸门**：全局 `asyncio.Event`；暂停时调度器在每轮入口直接返回，
+   **入站 UDP 回调不受影响，报文照常按原规则收包入队积包**；恢复后按 FIFO 排空。
+7. **断链迁移与切线选路**：`set_link_down()` 在同一事件循环线程内同步完成
+   “标记 down → 遍历流表 → 仅对 `active_link == 故障线` 的流改派”，目标在其余
+   up 线路间轮选；API 响应返回每条迁移明细。报文在**实际发送前**才经
+   `_resolve_send_link()` 解析当前线路，因此暂停期间切线后，待发报文一律按
+   当前线路状态选路，随流改道。
+8. **恢复回切**：`set_link_up()` 不移动任何健康流；巡检任务每
    `REBALANCE_INTERVAL` 扫描，仅当 `backlog==0`、`idle_for >= IDLE_TIMEOUT`
    且 `active_link != home_link`、home 已恢复时，才把流选回 home。
    双断导致 active 线路仍 down 的卡死流在恢复时立即解卡（不属于空闲回切）。
-7. **可观测/可核对**：接收端按到达索引记录每包（解析 JSON 的 flow/seq/label，
-   原始载荷存 `raw`）；控制面 `/api/received` 并发聚合两路顺序；
-   `/api/trace` 保留转发侧每包发送轨迹（流序号、线路、ok），
-   供“每包一次/流内有序”双向对账。
+9. **重置不补发**：`reset_runtime()` 直接清空流表与 per-flow 队列，被清掉的积包
+   不再被任何对象引用，调度器之后不可能发出；计数、轨迹、线路、闸门与调度参数复位。
+10. **可观测/可核对**：接收端按到达索引记录每包（解析 JSON 的 flow/seq/label，
+    原始载荷存 `raw`）；控制面 `/api/received` 并发聚合两路顺序；
+    `/api/trace` 保留转发侧每包发送轨迹（流序号、线路、ok），
+    `/api/egress` 与 `/api/status` 暴露单轮上限、轮次与累计尝试，
+    供“每包一次/流内有序/达限让出”双向对账。
 
 ## 目录结构
 
 ```
 app/
-  config.py        环境变量配置（Settings / LinkEndpoint）
-  forwarder.py     UDP 转发核心：流表、每流 worker、轮选、闸门、迁移、回切、轨迹
-  control.py       FastAPI 控制面 + 两路接收端聚合
+  config.py        环境变量配置（Settings / LinkEndpoint，含单轮上限等调度参数）
+  forwarder.py     UDP 转发核心：流表、中央出包调度器、轮选、闸门、迁移、回切、轨迹
+  control.py       FastAPI 控制面 + 两路接收端聚合（含 /api/egress 热更新）
   receiver.py      单路 UDP 接收端 + /received 实收顺序 HTTP 服务
 scripts/
   telemetry_client.py  设备遥测发生器（标准库，API 示例配套）
-  e2e_test.py          端到端实测脚本（39 项断言，仅标准库）
+  e2e_test.py          端到端实测脚本（44 项断言，仅标准库）
+  egress_demo.py       出包调度器专项演示（14 项核对：单轮上限、积包期再暂停、短流公平）
   local_stack.sh       无 Docker 的三进程栈 start/stop/status
-  api_examples.sh      curl API 全流程示例
+  api_examples.sh      curl API 全流程示例（含 /api/egress）
 tests/
-  test_forwarder.py    核心语义单元测试（6 项，FakeSender）
+  test_forwarder.py    核心语义单元测试（10 项，FakeSender）
   test_api.py          控制面/接收端 API 测试（2 项，TestClient + 真实 UDP）
 docs/
   API.md               完整 API 参考与示例
   VERIFICATION.md      实测记录与证据
-  e2e-test-output.txt  E2E 实测原始输出（两次运行均 39/39）
+  e2e-test-output.txt  E2E 实测原始输出
 docker-compose.yml     Compose 编排
 Dockerfile             三服务共用镜像（python:3.11-slim）
 requirements.txt       运行依赖锁定
@@ -162,34 +182,46 @@ requirements-dev.txt   测试依赖
 
 - [x] FastAPI 控制面管理本地 UDP 转发器（`app/control.py`），Swagger `/docs` 可用。
 - [x] 按来源地址+端口区分流；新流在可用线路间轮选（`app/forwarder.py`）。
-- [x] 暂停 / 放行出包：`POST /api/gate/pause`、`/resume`、`/api/gate`。
+- [x] **中央出包调度器**替代每流 worker：唯一消费者按轮转游标单遍扫描，
+  每条流每轮至多服务一次，热流持续进包时其他就绪流（含短流）也按轮轮到。
+- [x] **可配置单轮出包上限** `EGRESS_ROUND_MAX`：按所有流的发送尝试合计，
+  达限即让出事件循环；`GET/POST /api/egress` 可查询与运行期热更新（含 yield/idle 时长）。
+- [x] 暂停 / 放行出包：`POST /api/gate/pause`、`/resume`、`/api/gate`；
+  暂停期间入站 UDP 照常收包入队，闸门打开且有可用上联才发送。
 - [x] 模拟 A/B 任一路断开与恢复：`POST /api/links/{A,B}/down|up`。
-- [x] 断链只迁故障线路上的流；积压报文随流转发；每包仅发送一次；流内 FIFO、跨流交错。
-- [x] 恢复后粘性走当前线路，队列清空 + 空闲超时后才回切归属线路（参数可调）。
+- [x] 断链只迁故障线路上的流；**待发报文在实际发送前按当前线路状态选路**，
+  积压随流切换；每包至多尝试一次（失败不重试）；流内 FIFO、跨流按轮询交错。
+- [x] 恢复后粘性走当前线路，队列清空 + 空闲超时后才回切归属线路（沿用原空闲回切）。
+- [x] **重置清掉的积包之后不会发出**：`reset_runtime()` 清空流表与队列，报文不再被引用。
 - [x] 两路独立 UDP 接收端记录实收顺序，`GET /api/received` 聚合返回
   （另提供接收端直查 `/received`、`/health`、`POST /reset`）。
 - [x] Docker Compose 编排（forwarder + uplink-a + uplink-b，含端口/环境/依赖），
   共用 Dockerfile；可选 `demo` profile 设备模拟器。
-- [x] API 示例：`docs/API.md`、`scripts/api_examples.sh`、`scripts/telemetry_client.py`。
-- [x] 自动化测试与实测脚本：`tests/`（8 项）、`scripts/e2e_test.py`（39 项断言）。
+- [x] API 示例与专项演示：`docs/API.md`、`scripts/api_examples.sh`、
+  `scripts/telemetry_client.py`、`scripts/egress_demo.py`（积包期间再次暂停 + 短流出包）。
+- [x] 自动化测试与实测脚本：`tests/`（12 项）、`scripts/e2e_test.py`（44 项断言）。
 
 ### 已验证（本环境实际执行，证据见 [`docs/VERIFICATION.md`](docs/VERIFICATION.md)）
 
-- [x] `pytest tests/`：**8 passed**（轮选、积包切换、一次发送、FIFO、
-  空闲回切、只迁故障流、双断缓冲、重置、API 路由、接收端真实 UDP 收包）。
-- [x] `scripts/e2e_test.py` 对真实三进程栈三次运行均为 **PASS=39 / FAIL=0**，
-  覆盖积包切换 A→B、反向 B→A、恢复后空闲回切、跨流交错（切换 19 次）、
-  每包恰好一次、两路实收顺序对账（45 入 = 45 发 = 19+26 实收，零错误零丢弃）；
-  脚本通过流表差集发现服务端 flow key，对 Docker 发布端口 NAT 拓扑同样适用。
+- [x] `pytest tests/`：**12 passed**（轮选、积包切换、一次发送、FIFO、空闲回切、
+  只迁故障流、双断缓冲、重置不补发、**单轮上限与让出循环、热流不饿死短流、
+  调度参数热更新校验**、API 路由、接收端真实 UDP 收包）。
+- [x] `scripts/e2e_test.py` 对真实三进程栈连续两次运行均为 **PASS=44 / FAIL=0**，
+  覆盖原有 39 项外加调度器参数接口/非法值 422、重置积包不补发等。
+- [x] `scripts/egress_demo.py` 连续五次运行均为 **PASS=14 / FAIL=0**：
+  实测单轮达限后控制 API 未被饿死、积包放行后再次暂停立即冻结、暂停期新包照常
+  入队不发出、再放行后 FIFO 每包一次、热流下短流在排空过程中稳定轮到并先于热流完成。
+- [x] 专项手测：暂停切线后 6 个待发报文全部按新线路有序实收、恢复空闲回切后新包
+  回归属线；FakeSender 验证发送失败也计一次尝试且报文不重发。
 - [x] `telemetry_client.py` 实发验证轮选与顺序；`api_examples.sh` 全 curl 流程退出 0。
 - [x] `local_stack.sh start/status/stop` 完整生命周期验证，端口与进程干净回收。
-- [x] `docker-compose.yml` 经 Docker Compose v2.32.4 `config --quiet` 校验通过；
+- [x] `docker-compose.yml` 通过 YAML 解析与字段核对（含三个 `EGRESS_*` 变量）；
   Python 编译、pyflakes、bash 语法检查均通过。
 
 ### 未完成 / 受限项（如实说明）
 
 - [ ] **本沙箱无 Docker 守护进程且无 root，未实际执行 `docker compose up --build`**；
-  Compose 文件仅通过客户端配置校验。容器内运行的代码、依赖版本、uvicorn 入口与
+  Compose 文件通过 YAML/字段校验。容器内运行的代码、依赖版本、uvicorn 入口与
   已实测的三进程方式完全一致；在具备 Docker 的环境按上文命令即可复现，
   建议首次运行后执行 `python3 scripts/e2e_test.py --api-base http://127.0.0.1:8000`
   （Compose 默认 `IDLE_TIMEOUT=5`，脚本会自动读取该值调整等待）。

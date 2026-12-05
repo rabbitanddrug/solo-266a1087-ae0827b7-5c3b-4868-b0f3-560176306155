@@ -37,6 +37,16 @@ def test_control_api_routes_and_receiver_aggregation_degrades() -> None:
         assert client.post("/api/gate/pause").json()["paused"] is True
         assert client.post("/api/gate", json={"paused": False}).json()["paused"] is False
 
+        # 中央出包调度器：查询与热更新单轮出包上限
+        egr = client.get("/api/egress").json()["egress"]
+        assert egr["round_max"] >= 1 and "total_attempts" in egr
+        upd = client.post("/api/egress", json={"round_max": 25, "yield_interval": 0.001}).json()
+        assert upd["egress"]["round_max"] == 25 and upd["egress"]["yield_interval"] == 0.001
+        assert client.get("/api/status").json()["egress"]["round_max"] == 25
+        # 非法参数 422
+        assert client.post("/api/egress", json={"round_max": 0}).status_code == 422
+        assert client.post("/api/egress", json={"yield_interval": -1}).status_code == 422
+
         # 未知线路 404
         assert client.post("/api/links/C/down").status_code == 404
 

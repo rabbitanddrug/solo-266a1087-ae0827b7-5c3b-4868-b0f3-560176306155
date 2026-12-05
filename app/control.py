@@ -57,6 +57,21 @@ class GateBody(BaseModel):
     paused: bool = Field(..., description="true=暂停出包（积包）；false=放行")
 
 
+class EgressBody(BaseModel):
+    round_max: int | None = Field(
+        default=None, ge=1,
+        description="单轮出包上限：一轮内所有流发送尝试合计达到该值即让出事件循环",
+    )
+    yield_interval: float | None = Field(
+        default=None, ge=0,
+        description="达到上限/本轮有发送后让出事件循环的秒数（0=仅让出一次控制权）",
+    )
+    idle_interval: float | None = Field(
+        default=None, ge=0,
+        description="暂停/无可用线路/无就绪报文时调度器巡检睡眠秒数",
+    )
+
+
 # --------------------------------------------------------------------------- #
 # 工具：调用接收端 HTTP
 # --------------------------------------------------------------------------- #
@@ -113,6 +128,8 @@ async def root() -> dict[str, Any]:
             "POST /api/gate/pause",
             "POST /api/gate/resume",
             "POST /api/gate",
+            "GET  /api/egress",
+            "POST /api/egress",
             "GET  /api/flows",
             "GET  /api/flows/{flow_key}",
             "GET  /api/trace",
@@ -197,6 +214,34 @@ async def gate_set(body: GateBody) -> dict[str, Any]:
     else:
         forwarder.resume()
     return {"ok": True, "paused": forwarder.paused}
+
+
+# --------------------------------------------------------------------------- #
+# 中央出包调度器：单轮出包上限等参数查询 / 热更新
+# --------------------------------------------------------------------------- #
+
+@app.get("/api/egress", tags=["egress"])
+async def get_egress() -> dict[str, Any]:
+    """返回中央出包调度器的当前参数与计数（单轮上限、yield 时长、累计轮次/尝试）。"""
+    return {"ok": True, "egress": forwarder.egress_dict()}
+
+
+@app.post("/api/egress", tags=["egress"])
+async def configure_egress(body: EgressBody) -> dict[str, Any]:
+    """运行期热更新单轮出包上限等调度参数；留空字段保持不变。
+
+    典型用途：大批积包放行前把 ``round_max`` 调小，让控制 API（暂停/切线）
+    更频繁获得事件循环，值班操作可在一轮之内生效。
+    """
+    try:
+        egress = forwarder.configure_egress(
+            round_max=body.round_max,
+            yield_interval=body.yield_interval,
+            idle_interval=body.idle_interval,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"ok": True, "egress": egress}
 
 
 # --------------------------------------------------------------------------- #

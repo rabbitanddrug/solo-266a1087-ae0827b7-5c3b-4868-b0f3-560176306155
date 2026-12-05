@@ -1,114 +1,133 @@
-# 验证记录（2026-12-04）
+# 验证记录（2026-12-05）
 
 ## 环境
 
 - 主机：Linux 6.8（Ubuntu 24.04 系），Python 3.11.2，无 root / 无 sudo。
-- 沙箱内**没有安装 Docker 守护进程**（`docker`/`podman`/`dockerd` 均不存在，
-  无 `/run/docker.sock`），因此无法在本环境实际执行 `docker compose up --build`。
-- 为完成“实测”，使用项目**同一份应用代码、同一组 uvicorn 入口与等价拓扑**，
-  以三个独立进程运行（`scripts/local_stack.sh`）：
+- 沙箱内**没有 Docker 守护进程**（无 `docker`/`podman`/`dockerd`，无
+  `/run/docker.sock`），因此无法在本环境实际执行 `docker compose up --build`。
+- 系统 Python 无 pip/venv（`python3.11-venv` 不可用）。用 `get-pip.py` 把 pip 与
+  全部依赖装到独立目录 `/tmp/gsblib`（`--target`，不污染系统 site-packages），
+  再以 `PYTHONPATH=/tmp/gsblib` 运行；本地三进程栈通过包装器 `/tmp/gsb-python`
+  注入该 PYTHONPATH。依赖版本与 `requirements*.txt` 一致：
+  fastapi 0.115.6、uvicorn 0.34.0、pydantic 2.x、pytest 8.3.4、httpx 0.28.1、
+  另装 pyflakes、pyyaml 用于静态检查。
+- 实测仍用项目**同一份应用代码、同一组 uvicorn 入口与等价拓扑**，以三个独立
+  进程运行（`scripts/local_stack.sh`）：
   - `app.receiver:app` 链路 A：UDP `0.0.0.0:9001` + HTTP `127.0.0.1:8081`
   - `app.receiver:app` 链路 B：UDP `0.0.0.0:9002` + HTTP `127.0.0.1:8082`
   - `app.control:app`：HTTP `127.0.0.1:8000` + UDP 入口 `0.0.0.0:5000`，
-    线路指向 `127.0.0.1:9001/9002`，接收端查询指向 `127.0.0.1:8081/8082`，
-    `IDLE_TIMEOUT=2`、`REBALANCE_INTERVAL=0.2`（与 Compose 仅超时参数不同）。
-- 依赖装在临时 venv（`/tmp/gsbvenv`）：fastapi 0.115.6、uvicorn 0.34.0、
-  pydantic 2.14.4、pytest 8.3.4、httpx 0.28.1、pyflakes、pyyaml。
+    `IDLE_TIMEOUT=2`、`REBALANCE_INTERVAL=0.2`、`EGRESS_ROUND_MAX=20`、
+    `EGRESS_YIELD_INTERVAL=0`、`EGRESS_IDLE_INTERVAL=0.02`
+    （与 Compose 仅超时/上限默认值不同，参数本身同源同语义）。
 
-## 1. 静态与配置核对
+## 1. 本轮改动要点（对应需求）
+
+1. **中央出包调度器替代每流 worker**（`app/forwarder.py`）：唯一常驻任务
+   `_egress_loop` 调用同步、无 `await`、有界的 `_run_egress_round`，单消费者
+   读取所有 per-flow FIFO 队列——天然保证同流严格 FIFO、每包至多尝试一次。
+2. **可配置单轮出包上限**：新增 `EGRESS_ROUND_MAX`（默认 100，Compose 透传）。
+   一轮内所有流的“发送尝试”按合计计数（**发送失败也消耗一次尝试**），达限或
+   流表扫描完即结束本轮并 `sleep` 让出事件循环；控制 API 最多等一轮即被处理。
+   新增 `GET/POST /api/egress` 查询/热更新（`round_max>=1`、间隔 `>=0`，非法 422）。
+3. **流间公平**：每轮从轮转游标起点**单遍**扫描，每条流一轮至多取 1 包，
+   轮末游标前移一格——热流持续进包时其他就绪流（含短流）按轮稳定轮到。
+   （开发中曾出现“一轮内多遍扫描导致同流一轮被服务多次、短流被一轮排空”的
+   缺陷，细粒度采样复现后改为单遍扫描 + 轮末游标前移，已修复并加测试固化。）
+4. **暂停语义不变且入站照常**：暂停只让调度器在轮入口返回，UDP 回调照常收包入队；
+   闸门打开且有可用上联才发送。
+5. **切线后按当前线路选路**：报文在实际发送前才 `_resolve_send_link()`，
+   暂停期间切线的待发报文全部按新线路走；沿用原空闲回切。
+6. **重置不补发**：`reset_runtime()` 清空流表与队列，被清积包不再被引用，
+   调度器之后不可能发出；调度游标/参数同步复位。
+
+## 2. 静态与配置核对
 
 | 检查 | 命令 | 结果 |
 | --- | --- | --- |
 | Python 编译 | `python -m py_compile app/*.py scripts/*.py tests/*.py` | 通过 |
-| 未用导入/明显问题 | `pyflakes app/ scripts/ tests/` | clean（修复 1 个未用 `sys` 导入后） |
+| 未用导入/明显问题 | `pyflakes app/ scripts/ tests/` | clean |
 | Shell 语法 | `bash -n scripts/local_stack.sh scripts/api_examples.sh` | 通过 |
-| Compose 配置 | `docker-compose -f docker-compose.yml config --quiet`（Compose v2.32.4 独立二进制，仅客户端校验） | `COMPOSE_CONFIG_VALID`，4 个服务与全部端口映射归一化正确 |
+| Compose 编排 | `yaml.safe_load(docker-compose.yml)` | 解析通过，4 服务，forwarder 含三个 `EGRESS_*` 变量 |
 
-> 说明：`docker compose config` 只做客户端解析/校验，不需要 daemon；
-> 镜像构建与 `compose up` 因环境无 Docker daemon 未执行（见 README“未完成/受限项”）。
+> 本环境无 Compose 二进制与 daemon，未做 `docker compose config`/`up`；
+> 镜像构建与 `compose up` 在有 Docker 的主机按 README 即可复现。
 
-## 2. 单元 / API 测试：8 项全部通过
+## 3. 单元 / API 测试：12 项全部通过
 
-命令：`/tmp/gsbvenv/bin/python -m pytest tests/ -v`
-
-```
-tests/test_api.py::test_control_api_routes_and_receiver_aggregation_degrades PASSED
-tests/test_api.py::test_receiver_records_real_udp_order PASSED
-tests/test_forwarder.py::ForwarderCoreTests::test_all_links_down_buffers_then_drains_on_recovery_once PASSED
-tests/test_forwarder.py::ForwarderCoreTests::test_new_flows_round_robin_between_available_links PASSED
-tests/test_forwarder.py::ForwarderCoreTests::test_only_flows_on_failed_link_are_migrated PASSED
-tests/test_forwarder.py::ForwarderCoreTests::test_pause_accumulates_and_failover_moves_queue_once_in_order PASSED
-tests/test_forwarder.py::ForwarderCoreTests::test_recovery_keeps_current_link_until_drained_and_idle_timeout PASSED
-tests/test_forwarder.py::ForwarderCoreTests::test_reset_runtime_clears_state PASSED
-======================== 8 passed in 0.91s ========================
-```
-
-覆盖：轮选、暂停积包+故障迁移+每包一次+FIFO、恢复后空闲超时回切、
-只迁移故障线路流、双断缓冲与恢复后不重发、运行态重置、
-控制面路由与聚合降级、接收端真实 UDP 收包顺序与重置。
-
-## 3. 端到端实测：39 项断言三次运行均全部通过
-
-命令（栈运行中）：
+命令：`PYTHONPATH=/tmp/gsblib:. python -m pytest tests/ -q`
 
 ```
-/tmp/gsbvenv/bin/python scripts/e2e_test.py
-# E2E 结果: PASS=39  FAIL=0   （退出码 0；三次运行结果一致）
+12 passed in 1.18s
 ```
 
-去色完整输出见 [`e2e-test-output.txt`](./e2e-test-output.txt)
-（最后一次运行；脚本通过流表差集发现转发器侧真实 flow key，
-因此在 Docker 发布端口经 NAT 时也能正确关联，回环直连时与客户端本地端口一致）。
-关键实测数据（三次运行计数完全一致）：
+新增/强化的用例：
 
-- 共产生 7 条流、45 个报文；转发计数 `ingested=45, sent=45, send_errors=0,
-  dropped_queue_full=0`。
-- 两路接收端实收合计 19 + 26 = 45，与入站/发送完全对账。
-- **积包切换（A 断）**：暂停后 ACC 流积 8 包且接收端零实收；`POST /links/A/down`
-  后 ACC 立即从 A 迁到 B（同批 A 上的 BASE-F1 一并迁移，B 上的 BASE-F2 不动）；
-  放行后 8 包在 0.004s 内全部经 B 实收，序号严格 `0..7`，A 上无 ACC 包，
-  每序号在两路合计恰好 1 次；转发 trace 为 8 条 `ok=true`、全走 B。
-- **恢复回切**：A 恢复后 0.6s 采样内 ACC 仍走 B；在 `IDLE_TIMEOUT=2s` 满足后
-  巡检将其回切 A（轮询测得等待约 1.52s，叠加此前采样与巡检周期，与 2s 超时吻合）；
-  回切后 ACC-8 经 A 实收；全轨迹为 `0..7@B, 8@A`，无重复。
-- **交错**：IL1/IL2 各 10 包交替发送，两条流各自序号 `0..9` 完整有序；
-  发送轨迹中两流键交替切换 19 次。
-- **反向（B 断）**：BR 先在 B 收 0..3；暂停积 4..7；断 B 后 BR 与
-  BASE-F2、IL1（均在 B）迁 A，而 A 上的流（BASE-F1、ACC、IL2、GF 等）
-  迁移前后 active_link 完全不变；放行后 BR 4..7 在 A 有序，0..3 保留在 B；
-  B 恢复并空闲后 BR 回切 B，BR-8 经 B 实收且仅一次。
-- **闸门独立验证**：暂停时新流 GF 首包积压零实收，放行后 GF-0 实收一次。
-- **聚合接口**：`GET /api/received` 两路节点均 `ok=true`、`count == len(order)`，
-  顺序数组含 `index/ts/source/raw/flow/seq/label`。
+- `test_egress_round_cap_bounds_attempts_and_yields_to_control`：4 流各积 5 包、
+  `round_max=3`，断言每轮跨流尝试合计恰为 3、每条流每轮至多 1 包；排空期间
+  `pause()` 后下一轮立即 0 尝试；最终 20 包每包一次、各流 FIFO。
+- `test_hot_flow_does_not_starve_other_ready_flows`：热流 8 包 + 短流 1 包，
+  首轮两流各发 1 包（短流不被饿死），随后热流 FIFO 排空、短流仅一次。
+- `test_reset_discards_backlog_and_never_sends_it`：暂停积 6 包后 reset，
+  再让调度器跑若干轮，发送侧 0 尝试、报文绝不补发。
+- `test_configure_egress_validates_and_updates_live`：热更新生效，`round_max=0`、
+  负间隔抛 `ValueError`。
+- `test_api.py` 增加 `/api/egress` GET/POST、`/api/status.egress` 与 422 断言。
 
-最终两路实收分布（第二次运行快照）：
+## 4. 端到端实测：e2e 44 项断言连续两次全过
 
-| 接收端 | 包数 | 各流序号分布 |
-| --- | --- | --- |
-| A | 19 | BASE-F1:0-2；ACC:8；IL2:0-9；BR:4-7；GF:0 |
-| B | 26 | BASE-F2:0-2；ACC:0-7；IL1:0-9；BR:0-3,8 |
+命令（栈运行中）：`/tmp/gsb-python scripts/e2e_test.py`
 
-## 4. 配套脚本实测
+```
+E2E 结果: PASS=44  FAIL=0   （连续两次一致；去色输出见 e2e-test-output.txt）
+```
 
-- `scripts/telemetry_client.py --flows 2 --per-flow 3`：发出 6 包；
-  两个独立源端口分别被识别为 demo-0→A（seq 0,1,2）、demo-1→B（seq 0,1,2）。
-- `bash scripts/api_examples.sh`：对运行中的栈执行全部 curl 示例，退出码 0，
-  各接口返回符合文档（日志 `/tmp/gsb-stack/api-examples.log`）。
-- `scripts/local_stack.sh start/status/stop`：start 健康检查通过后正常退出；
-  status 正确报告三个 PID；stop 按进程组终止三进程，端口 8000/8081/8082
-  与 UDP 5000/9001/9002 全部释放，pidfile 清理。
+在原 39 项（轮选、积包切换 A→B 与反向 B→A、空闲回切、跨流交错、每包一次、
+两路实收对账）基础上新增：
 
-## 5. 未执行 / 受限项
+- 调度器参数接口可用、单轮上限为正整数、`round_max=0` 返回 422；
+- 第 7 节“运行态重置”：RST 流暂停积 6 包零实收 → `POST /api/forward/reset`
+  → 流表为空、计数归零 → 放行后这 6 包仍零实收（不补发）。
 
-1. **未在本沙箱运行 `docker compose up --build`**：环境无 Docker/Podman 守护进程
-   且无 root 安装。Compose 文件已用 Compose v2 CLI 通过 `config` 校验；
-   镜像内运行的就是已实测的同一套代码与入口（依赖版本与本地 venv 一致）。
-   在有 Docker 的主机上执行 `docker compose up --build` 即可按 README 复现。
+## 5. 出包调度器专项演示：14 项核对连续五次全过
+
+命令：`/tmp/gsb-python scripts/egress_demo.py`（默认热流 200 包、演示上限 5）
+
+```
+EGRESS 演示结果: PASS=14  FAIL=0   （连续五次运行一致）
+```
+
+覆盖（对应“积包期间再次暂停及短流出包”）：
+
+- 热更新 `round_max=5`；暂停积 200 包零实收；
+- 放行后等两个有发送轮次再暂停：**在大批积包排空之前即冻结**，冻结后
+  `sent` 与轮次都不再增长（控制 API 未被饿死），并按实际轮次核对
+  `每轮尝试 <= round_max`；
+- 暂停期间再进 5 包：照常入队、不发出；再放行后 205 包严格 `0..204`、每包一次；
+- B 段把轮间 yield 调到 0.2s：热流再积 200 包、短流仅 3 包，采样抓到短流
+  排空过程中“两流都在被轮转服务、热流仍有大量积压”，短流先于热流完成且
+  `0,1,2` 有序每包一次；热流最终 405 包全序、每包一次；演示后恢复原参数。
+
+## 6. 针对性手测
+
+- **切线选路**：暂停积 6 包（home=A）→ `POST /links/A/down` 迁到 B → 放行，
+  6 包全部在 B 按 `0..5` 有序实收、每包一次；A 恢复并空闲回切后，第 7 包经 A 实收。
+- **失败即一次尝试、不重发**（FakeSender，B 路强制 `sendto` 失败）：
+  报文 `send_errors=1`、`backlog` 归 0、累计 `egress_attempts` 增加，
+  等待后该流 trace 仍只有 1 条（无重试/无复制）。
+- `bash scripts/api_examples.sh` 全 curl 流程（含 `/api/egress` 与 422 演示、
+  内嵌 egress_demo）退出 0。
+- `local_stack.sh start/status/stop` 生命周期正常，端口与进程干净回收。
+
+## 7. 未执行 / 受限项
+
+1. **未在本沙箱运行 `docker compose up --build`**：环境无 Docker/Podman 守护
+   进程且无 root。Compose 文件经 YAML 解析与字段核对；镜像内运行的就是已实测的
+   同一套代码与入口（依赖版本与本地隔离环境一致）。在有 Docker 的主机执行
+   `docker compose up --build` 即可复现。
 2. 未做真实网络故障（iptables/丢包/延迟）注入；“断链”是控制面模拟
-   （线路状态 + 路由迁移，不再向该线路发送），符合需求中“模拟一路断开和恢复”。
-   UDP 本身不保证可靠传输；本方案在 compose/本机网络无丢包条件下做到
-   不重发、不复制、流内有序，接收端实收顺序即为最终核对依据。
+   （线路状态 + 路由切换，不再向该线路发送）。UDP 本身不保证可靠传输；
+   本方案在回环/容器网络零丢包条件下做到不重发、不复制、流内有序。
 3. 未做高并发/长稳压测与队列满丢弃的压力测试（队列上限默认 10000，
    满时计入 `dropped_queue_full` 并记日志，不阻塞事件循环）。
-4. API 未加鉴权（定位为厂区内网本地管理接口）；如需跨网段暴露应在前置网关
+4. API 未加鉴权（定位为厂区内网本地管理接口）；跨网段暴露应在前置网关
    加认证/TLS。

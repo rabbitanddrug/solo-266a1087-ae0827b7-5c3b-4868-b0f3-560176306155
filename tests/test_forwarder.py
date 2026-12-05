@@ -12,7 +12,8 @@ from app.config import LinkEndpoint, Settings
 from app.forwarder import FakeSender, Forwarder
 
 
-def make_settings(idle_timeout: float = 0.2, interval: float = 0.05) -> Settings:
+def make_settings(idle_timeout: float = 0.2, interval: float = 0.05,
+                  egress_round_max: int = 100) -> Settings:
     return Settings(
         ingest_host="127.0.0.1",
         ingest_port=0,
@@ -21,6 +22,9 @@ def make_settings(idle_timeout: float = 0.2, interval: float = 0.05) -> Settings
         flow_queue_max=1000,
         trace_max=1000,
         gate_initially_paused=False,
+        egress_round_max=egress_round_max,
+        egress_yield_interval=0.0,
+        egress_idle_interval=0.02,
         links=(
             LinkEndpoint("A", "127.0.0.1", 9001, "http://127.0.0.1:8081"),
             LinkEndpoint("B", "127.0.0.1", 9002, "http://127.0.0.1:8082"),
@@ -153,6 +157,112 @@ class ForwarderCoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.fwd.stats.ingested, 0)
         self.assertTrue(self.fwd.links["A"].up)
         self.assertFalse(self.fwd.paused)
+
+    async def test_egress_round_cap_bounds_attempts_and_yields_to_control(self) -> None:
+        # round_max=3：一轮内跨流合计发送尝试不得超过 3；每条流一轮至多 1 个尝试
+        fwd = Forwarder(make_settings(egress_round_max=3), sender=self.sender)
+        await fwd.start(start_ingest=False)
+        try:
+            fwd.pause()
+            addrs = [self.addr(30), self.addr(31), self.addr(32), self.addr(33)]
+            for a in addrs:                       # 4 条流各积 5 包
+                for i in range(5):
+                    fwd.ingest(f"{a[1]}-{i}".encode(), a)
+            await self.wait_until(
+                lambda: all(f.backlog == 5 for f in fwd.flows.values()))
+
+            # 暂停状态下一轮不产生任何尝试，报文全部留在队列
+            self.assertEqual(fwd._run_egress_round(), 0)
+            self.assertEqual(sum(f.queue.qsize() for f in fwd.flows.values()), 20)
+
+            fwd.resume()
+            attempts = fwd._run_egress_round()
+            self.assertEqual(attempts, 3)                      # 单轮上限即跨流尝试合计
+            self.assertEqual(len(self.sender.sent), 3)
+            self.assertEqual(fwd.stats.egress_attempts, 3)
+            # 每条流在该轮至多发出 1 个（公平性，不被任何流独占）
+            self.assertTrue(all(f.sent <= 1 for f in fwd.flows.values()))
+
+            # 下一轮游标前移，服务另外的流；仍不超过上限
+            self.assertEqual(fwd._run_egress_round(), 3)
+            fwd.pause()                                        # 值班员在排空期间再次暂停
+            self.assertEqual(fwd._run_egress_round(), 0)       # 闸门关闭，立即停发
+            fwd.resume()
+            # 排空剩余报文，核对每包恰好一次、各流严格 FIFO
+            for _ in range(20):
+                if all(f.queue.qsize() == 0 for f in fwd.flows.values()):
+                    break
+                fwd._run_egress_round()
+            for a in addrs:
+                key = f"{a[0]}:{a[1]}"
+                flow = fwd.flows[key]
+                self.assertEqual(flow.queue.qsize(), 0)
+                got = [d for link, d in self.sender.sent
+                       if d.startswith(f"{a[1]}-".encode())]
+                self.assertEqual(got, [f"{a[1]}-{i}".encode() for i in range(5)])
+            self.assertEqual(len(self.sender.sent), 20)       # 4 流 x 5 包，每包一次
+        finally:
+            await fwd.stop()
+
+    async def test_hot_flow_does_not_starve_other_ready_flows(self) -> None:
+        # 两条流，热流持续补包；每轮每条流至多取一个，冷/短流必须按轮轮到
+        fwd = Forwarder(make_settings(egress_round_max=4), sender=self.sender)
+        await fwd.start(start_ingest=False)
+        try:
+            hot_addr, cold_addr = self.addr(40), self.addr(41)
+            fwd.pause()
+            for i in range(8):
+                fwd.ingest(f"h{i}".encode(), hot_addr)
+            fwd.ingest(b"cold-only", cold_addr)
+            hot = fwd.flows["10.0.0.1:40040"]
+            cold = fwd.flows["10.0.0.1:40041"]
+            await self.wait_until(lambda: hot.backlog == 8 and cold.backlog == 1)
+
+            fwd.resume()
+            first = fwd._run_egress_round()  # 两条流各至多 1 包：本轮共 2 个尝试
+            self.assertEqual(first, 2)
+            # 一轮内冷流（短流）发出它唯一的报文，不会被热流堵死；热流同轮也轮到
+            self.assertEqual(cold.queue.qsize(), 0)
+            self.assertEqual(cold.sent, 1)
+            self.assertEqual(hot.sent, 1)
+
+            # 排空剩余热流报文：FIFO、每包一次
+            while hot.queue.qsize():
+                fwd._run_egress_round()
+            all_data = [d for _, d in self.sender.sent]
+            hot_data = [d for d in all_data if d.startswith(b"h")]
+            self.assertEqual(hot_data, [f"h{i}".encode() for i in range(8)])
+            self.assertEqual(len([d for d in all_data if d == b"cold-only"]), 1)
+        finally:
+            await fwd.stop()
+
+    async def test_reset_discards_backlog_and_never_sends_it(self) -> None:
+        self.fwd.pause()
+        addr = self.addr(50)
+        for i in range(6):
+            self.fwd.ingest(f"z{i}".encode(), addr)
+        flow = self.fwd.flows["10.0.0.1:40050"]
+        await self.wait_until(lambda: flow.backlog == 6)
+        self.assertEqual(self.sender.sent, [])
+
+        self.fwd.reset_runtime()                 # 清掉积包
+        self.assertNotIn("10.0.0.1:40050", self.fwd.flows)
+        # 让调度器再跑若干轮：被清掉的报文绝不可能发出
+        await asyncio.sleep(0.15)
+        self.assertEqual(self.sender.sent, [])
+        self.assertEqual(self.fwd.stats.egress_attempts, 0)
+
+    async def test_configure_egress_validates_and_updates_live(self) -> None:
+        self.fwd.configure_egress(round_max=7, yield_interval=0.001, idle_interval=0.03)
+        self.assertEqual(self.fwd.egress_round_max, 7)
+        info = self.fwd.egress_dict()
+        self.assertEqual(info["round_max"], 7)
+        self.assertEqual(info["yield_interval"], 0.001)
+        self.assertEqual(info["idle_interval"], 0.03)
+        with self.assertRaises(ValueError):
+            self.fwd.configure_egress(round_max=0)
+        with self.assertRaises(ValueError):
+            self.fwd.configure_egress(yield_interval=-1)
 
 
 if __name__ == "__main__":
